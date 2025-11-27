@@ -1,0 +1,171 @@
+=>package.json
+{
+"name": "ndjson-stream-demo"
+,
+"version": "1.0.0"
+,
+"type": "module"
+,
+"scripts": {
+"start": "node server.js"
+,
+"dev": "nodemon server.js"
+},
+"dependencies": {
+"express": "^4.21.0"
+},
+"devDependencies": {
+"nodemon": "^3.1.10"
+}
+}
+
+=>code13.js
+import express from "express";
+import { once } from "events";
+import net from "net";
+const app = express();
+function clientAbortMiddleware(req, res, next) {
+const controller = new AbortController();
+const onClose = () => controller.abort();
+req.on("close", onClose);
+req.on("aborted", onClose);
+res.on("close", onClose);
+req.signal = controller.signal;
+res.once("finish", () => {
+ req.off("close", onClose);
+ req.off("aborted", onClose);
+ res.off("close", onClose);
+});
+next();
+}
+app.use(clientAbortMiddleware);
+async function* produceData(signal) {
+let i = 0;
+while (true) {
+ if (signal && signal.aborted) {
+ // cooperative shutdown
+ return;
+ }
+ // simulate async work (e.g., DB query, computation)
+ await new Promise((r) => setTimeout(r, 150)); // 150ms per item
+ yield { id: i++, ts: new Date().toISOString(), message: "item" };
+}
+}
+async function streamNDJSON(res, asyncIterable, signal) {
+// set NDJSON headers
+res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+res.setHeader("Cache-Control", "no-cache, no-transform");
+res.setHeader("Transfer-Encoding", "chunked");
+if (typeof res.flushHeaders === "function") {
+ try {
+ res.flushHeaders();
+ } catch (e) {
+ // ignore if not available
+ }
+}
+try {
+ for await (const obj of asyncIterable) {
+ if (signal && signal.aborted) break;
+ const line = JSON.stringify(obj) + "\n";
+ // write returns false when the kernel buffer is full -> backpressure
+ const ok = res.write(line);
+ if (!ok) {
+ // Wait for 'drain' or abort
+ await Promise.race([
+ once(res, "drain"),
+ new Promise((_, reject) => {
+ if (!signal) return;
+ const onAbort = () => {
+ signal.removeEventListener("abort", onAbort);
+ reject(new Error("aborted"));
+ };
+ signal.addEventListener("abort", onAbort, { once: true });
+ }),
+ ]).catch((err) => {
+ // If aborted, stop producing/streaming
+ if (err && err.message === "aborted") {
+ // graceful break
+ }
+ });
+ if (signal && signal.aborted) break;
+ }
+ }
+} catch (err) {
+ // log non-abort errors
+ if (!(err && err.message === "aborted")) {
+ console.error("streamNDJSON error:", err);
+ }
+} finally {
+ // best-effort close
+ try {
+ res.end();
+ } catch (e) {
+ // ignore
+ }
+}
+}
+app.get("/stream", async (req, res) => {
+const signal = req.signal;
+if (signal) {
+ signal.addEventListener(
+ "abort"
+,
+ () => {
+ console.log("Client disconnected — abort signal received.");
+ },
+ { once: true }
+ );
+}
+const generator = produceData(signal);
+await streamNDJSON(res, generator, signal);
+});
+app.get("/", (req, res) => {
+res.send(
+`<html>
+<body>
+<h3>NDJSON stream demo</h3>
+<p>Open a stream: <code>curl -N http://localhost:3000/stream</code></p>
+<p>Stop client to test abort: Ctrl+C in curl or close browser/tab.</p>
+</body>
+</html>`
+);
+});
+function findAvailablePort(startPort = 3000, maxPort = 3100) {
+return new Promise((resolve, reject) => {
+const tryPort = (p) => {
+const tester = net.createServer();
+tester.once("error", (err) => {
+tester.close();
+if (err.code === "EADDRINUSE") {
+if (p < maxPort) return tryPort(p + 1);
+return reject(new Error("No available ports"));
+}
+return reject(err);
+});
+tester.once("listening", () => {
+tester.close(() => resolve(p));
+});
+tester.listen(p);
+};
+tryPort(startPort);
+});
+}
+(async () => {
+const startPort = Number(process.env.PORT) || 3000;
+try {
+const PORT = await findAvailablePort(startPort);
+const server = app.listen(PORT, () => {
+console.log(`NDJSON stream server listening at http://localhost:${PORT}`);
+});
+// Graceful shutdown
+process.on("SIGINT", () => {
+console.log("Shutting down...");
+server.close(() => process.exit(0));
+});
+server.on("error", (err) => {
+console.error("Server error:", err);
+});
+} catch (err) {
+console.error("Failed to start server:", err);
+}
+})();
